@@ -21,3 +21,5 @@ services:
         sync: false
       - key: BOT_ENDPOINT_TOKEN
         sync: false
+      - key: QR_TOKEN
+        sync: false

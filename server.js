@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import pino from 'pino';
+import QRCode from 'qrcode';
 import qrcode from 'qrcode-terminal';
 import makeWASocket, {
   Browsers,
@@ -18,7 +19,11 @@ const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const BOT_ENDPOINT_URL = process.env.BOT_ENDPOINT_URL?.trim() || '';
 const BOT_ENDPOINT_TOKEN = process.env.BOT_ENDPOINT_TOKEN?.trim() || '';
 const BOT_ENDPOINT_TIMEOUT_MS = Number(process.env.BOT_ENDPOINT_TIMEOUT_MS) || 15000;
+const QR_TOKEN = process.env.QR_TOKEN?.trim() || '';
 const RECONNECT_DELAY_MS = 3000;
+
+let latestQr = '';
+let waConnectionState = 'connecting';
 
 // Normas anti-ban: límites de frecuencia y pausa natural de escritura
 const CHAT_COOLDOWN_MS = 3500;
@@ -264,16 +269,22 @@ async function startWhatsAppBot() {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
+      latestQr = qr;
+      waConnectionState = 'qr_ready';
       logger.info('Escanea el código QR con WhatsApp para vincular el bot:');
       qrcode.generate(qr, { small: true });
     }
 
     if (connection === 'open') {
+      latestQr = '';
+      waConnectionState = 'open';
       logger.info('Conexión con WhatsApp establecida correctamente.');
       return;
     }
 
     if (connection === 'close') {
+      latestQr = '';
+      waConnectionState = 'reconnecting';
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
@@ -330,6 +341,26 @@ function startHttpServer() {
 
   app.get('/ping', (_req, res) => {
     res.status(200).json({ status: 'ok', alive: true });
+  });
+
+  app.get('/qr', async (req, res) => {
+    if (!QR_TOKEN || req.query.token !== QR_TOKEN) {
+      return res.status(403).send('Acceso denegado. Usa el enlace con token.');
+    }
+    if (waConnectionState === 'open') {
+      return res.status(200).send(
+        '<!doctype html><html lang="es"><body style="font-family:sans-serif;display:grid;place-items:center;min-height:100vh;background:#f5f5f0"><h2>✅ WhatsApp ya está vinculado y activo.</h2></body></html>'
+      );
+    }
+    if (!latestQr) {
+      return res.status(200).send(
+        '<!doctype html><html lang="es"><head><meta http-equiv="refresh" content="3"></head><body style="font-family:sans-serif;display:grid;place-items:center;min-height:100vh;background:#f5f5f0"><p>Generando código QR de WhatsApp... recargando.</p></body></html>'
+      );
+    }
+    const svg = await QRCode.toString(latestQr, { type: 'svg', margin: 2, width: 320 });
+    res.status(200).send(
+      `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta http-equiv="refresh" content="15"><title>Vincular WhatsApp Bot</title></head><body style="font-family:sans-serif;display:grid;place-items:center;min-height:100vh;background:#f5f5f0;margin:0"><div style="background:#fff;padding:24px 28px;border-radius:16px;box-shadow:0 12px 32px rgba(0,0,0,.1);text-align:center"><h2 style="margin:0 0 8px">Escanea con WhatsApp</h2><p style="margin:0 0 16px;color:#555;font-size:14px">Dispositivos vinculados → Vincular un dispositivo</p>${svg}<p style="margin:12px 0 0;color:#777;font-size:12px">Se actualiza automáticamente cada 15s</p></div></body></html>`
+    );
   });
 
   app.listen(PORT, () => {
