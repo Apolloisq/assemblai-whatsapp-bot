@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: whatsapp-bot-24-7
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /ping
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_DIR
+        value: auth_info_baileys
+      - key: LOG_LEVEL
+        value: info
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: GROQ_API_KEY
+        sync: false
+      - key: BOT_ENDPOINT_URL
+        sync: false
+      - key: BOT_ENDPOINT_TOKEN
+        sync: false

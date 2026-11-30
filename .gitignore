@@ -1,0 +1,15 @@
+# Dependencias
+node_modules/
+
+# Variables de entorno
+.env
+
+# Sesión local de Baileys (credenciales y llaves de WhatsApp)
+auth_info_baileys/
+baileys_auth_info/
+session/
+
+# Logs y archivos temporales
+*.log
+npm-debug.log*
+.DS_Store
