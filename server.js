@@ -6,6 +6,7 @@ import qrcode from 'qrcode-terminal';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -14,8 +15,15 @@ const PORT = Number(process.env.PORT) || 3000;
 const SESSION_DIR = process.env.SESSION_DIR || 'auth_info_baileys';
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info';
 const GROQ_API_KEY = process.env.GROQ_API_KEY?.trim() || '';
+const GROQ_TRANSCRIPTION_API_KEY =
+  process.env.GROQ_TRANSCRIPTION_API_KEY?.trim() || GROQ_API_KEY;
 const GROQ_MODEL = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-20b';
+const GROQ_WHISPER_MODEL =
+  process.env.GROQ_WHISPER_MODEL?.trim() || 'whisper-large-v3-turbo';
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_TRANSCRIPTION_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
+const SUPABASE_URL = process.env.SUPABASE_URL?.trim() || '';
+const SUPABASE_KEY = process.env.SUPABASE_KEY?.trim() || '';
 const BOT_ENDPOINT_URL = process.env.BOT_ENDPOINT_URL?.trim() || '';
 const BOT_ENDPOINT_TOKEN = process.env.BOT_ENDPOINT_TOKEN?.trim() || '';
 const BOT_ENDPOINT_TIMEOUT_MS = Number(process.env.BOT_ENDPOINT_TIMEOUT_MS) || 15000;
@@ -32,44 +40,35 @@ const MIN_TYPING_DELAY_MS = 900;
 const MAX_TYPING_DELAY_MS = 1800;
 const lastReplyByJid = new Map();
 const chatHistoryByJid = new Map();
+const pendingAudioByJid = new Map();
 let globalReplyTimestamps = [];
 
 const logger = pino({ level: LOG_LEVEL });
 const baileysLogger = logger.child({ module: 'baileys' }, { level: 'warn' });
 
-const SYSTEM_PROMPT = `Eres el Bot de WhatsApp oficial de AssemblAI. Respondes en español de forma amable, clara y natural.
+const BASE_SYSTEM_PROMPT = `Eres el Bot de WhatsApp oficial de AssemblAI (HAI). Respondes en español de forma amable, clara y natural.
 
 NORMAS ESTRICTAS ANTI-BAN DE WHATSAPP:
 1. Responde SOLO a lo que la persona te escribe; nunca envíes spam, promociones, cadenas ni enlaces sospechosos.
 2. Mantén tus respuestas breves y fáciles de leer en celular (máximo 4 a 6 líneas o viñetas puntuales).
 3. Nunca pidas contraseñas, códigos OTP ni datos bancarios.
-4. Usa únicamente los datos reales registrados abajo; si algo no figura, dilo con honestidad sin inventar cifras.
+4. No uses asteriscos dobles (**texto**); usa texto limpio o un solo asterisco (*texto*) si necesitas resaltar algo.
+5. Usa únicamente los datos reales registrados abajo; si algo no figura, dilo con honestidad sin inventar cifras.
 
-OBRA PRINCIPAL ACTIVA — "Casa Patio" (casa pequeña de una planta):
-- Tipo: Vivienda nueva | Ubicación: Cuenca, Ecuador | Área: 240 m²
-- Alcance: Vivienda de una planta con patio central y acabados básicos.
-- Inicio previsto: 2026-11-23 | Cuadrilla: 8 personas | Jornada: 8 h/día | Tarifa mano de obra: $35 USD/día | Presupuesto referencial: $48,600 USD
-- Actividades:
-  • Cimentación y estructura: 100 / 240 m² (42%) · rend. 30 m²/día
-  • Mampostería: 38 / 185 m² (21%) · rend. 24 m²/día
-  • Instalaciones y acabados: 0 / 240 m² (0%) · rend. 18 m²/día
-- Materiales en inventario:
-  • Cemento: 126 / 180 sacos ($8.50 c/u)
-  • Bloque: 1,470 / 2,200 unid. ($0.72 c/u)
-  • Acero corrugado: 510 / 680 kg ($1.28 c/kg)
-  • Arena: 12 / 18 m³ ($22 c/m³)
-  • Tubería PVC: 90 / 90 m ($3.40 c/m)
-- Últimos partes diarios:
-  • 2026-11-24 Cimentación y estructura: 30 m² · Costo $420 · Replanteo y armado del primer tramo.
-  • 2026-11-25 Cimentación y estructura: 34 m² · Costo $185 · Hormigonado del segundo tramo y revisión de niveles.
-  • 2026-11-26 Cimentación y estructura: 36 m² · Costo $310 · Avance en estructura; pendiente confirmar entrega de material.
-  • 2026-11-27 Mampostería: 38 m² · Costo $96 · Muros del ala norte; falta recibir bloque para el área del patio.
+OBRAS DE EJEMPLO DEL PROTOTIPO:
+1) "Casa Patio" (casa pequeña de 1 planta · Cuenca, Ecuador · 240 m² · Cuadrilla 8 · Presupuesto $48,600 USD):
+   - Actividades: Cimentación y estructura 100/240 m² (42%), Mampostería 38/185 m² (21%), Instalaciones y acabados 0/240 m² (0%).
+   - Materiales: Cemento 126/180 sacos ($8.50), Bloque 1470/2200 unid. ($0.72), Acero corrugado 510/680 kg ($1.28), Arena 12/18 m³ ($22), Tubería PVC 90/90 m ($3.40).
+   - Último parte (2026-11-27): Mampostería 38 m² ($96) — Muros del ala norte; falta recibir bloque para el patio.
+2) "Casa en la playa" (Salinas, Ecuador · 140 m² · Cuadrilla 7 · Presupuesto $62,500 USD):
+   - Actividades: Excavación y cimentación 12/38 m³ (32%), Estructura de hormigón 36/140 m² (26%), Mampostería exterior 0/210 m², Instalaciones y acabados 0/140 m².
+   - Materiales: Hormigón premezclado 34/42 m³ ($112), Cemento 201/240 sacos ($8.80), Acero 780/950 kg ($1.35), Arena lavada 21/25 m³ ($24).
+3) "Casa de 2 pisos" (Quito, Ecuador · 260 m² · Cuadrilla 10 · Presupuesto $98,500 USD):
+   - Actividades: Cimentación 58/58 m³ (100%), Columnas y losas 86/260 m² (33%), Mampostería por pisos 112/440 m² (25%), Instalaciones 0/260 m², Acabados 0/260 m².
+4) "Edificio pequeño" (4 niveles · Loja, Ecuador · 680 m² · Cuadrilla 14 · Presupuesto $286,000 USD):
+   - Actividades: Excavación 180/180 m³ (100%), Cimentación 48/92 m³ (52%), Estructura por niveles 90/680 m² (13%), Mampostería 0/1250 m², Instalaciones 0/680 m².
 
-OBRA SECUNDARIA DE REFERENCIA — "Edificio pequeño":
-- Tipo: Edificio residencial (4 niveles con locales en planta baja) | Ubicación: Loja, Ecuador | Área: 680 m² | Presupuesto: $286,000 USD | Cuadrilla: 14 personas
-- Actividades: Excavación 180/180 m³ (100%), Cimentación 48/92 m³ (52%), Estructura por niveles 90/680 m² (13%), Mampostería 0/1250 m², Instalaciones 0/680 m².
-
-Si el usuario te saluda ("hola", "buenas", etc.), salúdalo cordialmente como asistente de AssemblAI y pregúntale qué desea consultar sobre la obra Casa Patio (casa pequeña).`;
+Si el usuario saluda ("hola", "buenas"), preséntate como asistente de AssemblAI y pregúntale qué obra de ejemplo o nueva desea consultar.`;
 
 function canReplySafely(remoteJid) {
   const now = Date.now();
@@ -106,11 +105,6 @@ async function sendSafeReply(sock, remoteJid, text, quotedMsg) {
   }
 }
 
-/**
- * Extrae el texto legible de un mensaje entrante de Baileys.
- * @param {import('@whiskeysockets/baileys').WAMessage} msg
- * @returns {string}
- */
 function extractMessageText(msg) {
   const content = msg.message;
   if (!content) return '';
@@ -120,13 +114,88 @@ function extractMessageText(msg) {
     content.extendedTextMessage?.text ||
     content.imageMessage?.caption ||
     content.videoMessage?.caption ||
+    content.buttonsResponseMessage?.selectedDisplayText ||
+    content.listResponseMessage?.title ||
     ''
   ).trim();
 }
 
 /**
- * Envía el mensaje entrante al endpoint web configurado y devuelve el texto de respuesta si existe.
+ * Descarga un mensaje de audio de WhatsApp y lo transcribe con Groq Whisper.
  */
+async function transcribeAudioMessage(sock, msg) {
+  const audioBuffer = await downloadMediaMessage(
+    msg,
+    'buffer',
+    {},
+    { logger: baileysLogger, reuploadRequest: sock.updateMediaMessage }
+  );
+
+  const mime = msg.message?.audioMessage?.mimetype || 'audio/ogg';
+  const ext = mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : 'ogg';
+  const form = new FormData();
+  form.append('file', new Blob([audioBuffer], { type: mime }), `audio.${ext}`);
+  form.append('model', GROQ_WHISPER_MODEL);
+  form.append('language', 'es');
+
+  const response = await fetch(GROQ_TRANSCRIPTION_URL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${GROQ_TRANSCRIPTION_API_KEY}` },
+    body: form,
+    signal: AbortSignal.timeout(25000),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`Groq Whisper HTTP ${response.status}: ${errText.slice(0, 200)}`);
+  }
+
+  const data = await response.json();
+  return (data?.text || '').trim();
+}
+
+/**
+ * Consulta obras nuevas guardadas en Supabase para incluirlas en el contexto del bot.
+ */
+async function fetchSupabaseProjectsContext() {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return '';
+  try {
+    const url =
+      `${SUPABASE_URL.replace(/\/$/, '')}/rest/v1/projects` +
+      `?select=name,type,location,area,area_unit,budget,currency,is_sample,project_activities(name,qty,unit,done),project_materials(name,qty,unit,stock)` +
+      `&is_sample=eq.false&order=created_at.desc&limit=5`;
+    const res = await fetch(url, {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return '';
+    const rows = await res.json();
+    if (!Array.isArray(rows) || !rows.length) return '';
+
+    const summary = rows
+      .map((p) => {
+        const acts = (p.project_activities || [])
+          .slice(0, 4)
+          .map((a) => `${a.name} ${a.done || 0}/${a.qty} ${a.unit || ''}`)
+          .join(', ');
+        const mats = (p.project_materials || [])
+          .slice(0, 4)
+          .map((m) => `${m.name} ${m.stock || 0}/${m.qty} ${m.unit || ''}`)
+          .join(', ');
+        return `- "${p.name}" (${p.type || 'Obra'} · ${p.location || 'Sin ubicación'} · ${p.area || 0} ${p.area_unit || 'm²'} · Presupuesto $${p.budget || 0} ${p.currency || 'USD'})\n  Actividades: ${acts || 'Sin actividades'}\n  Materiales: ${mats || 'Sin materiales'}`;
+      })
+      .join('\n');
+
+    return `\n\nOBRAS NUEVAS REGISTRADAS EN SUPABASE:\n${summary}`;
+  } catch (err) {
+    logger.warn({ err }, 'No se pudo consultar Supabase para contexto');
+    return '';
+  }
+}
+
 async function forwardToWebEndpoint(payload) {
   const headers = { 'Content-Type': 'application/json' };
   if (BOT_ENDPOINT_TOKEN) {
@@ -154,12 +223,11 @@ async function forwardToWebEndpoint(payload) {
   return typeof reply === 'string' && reply.trim() ? reply.trim() : null;
 }
 
-/**
- * Consulta la API de Groq manteniendo un historial corto por chat.
- */
 async function askGroq(remoteJid, userText) {
   const history = chatHistoryByJid.get(remoteJid) || [];
   const nextHistory = [...history, { role: 'user', content: userText }].slice(-8);
+  const dynamicProjects = await fetchSupabaseProjectsContext();
+  const fullSystemPrompt = BASE_SYSTEM_PROMPT + dynamicProjects;
 
   const response = await fetch(GROQ_API_URL, {
     method: 'POST',
@@ -171,7 +239,7 @@ async function askGroq(remoteJid, userText) {
       model: GROQ_MODEL,
       temperature: 0.4,
       max_tokens: 600,
-      messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...nextHistory],
+      messages: [{ role: 'system', content: fullSystemPrompt }, ...nextHistory],
     }),
     signal: AbortSignal.timeout(BOT_ENDPOINT_TIMEOUT_MS),
   });
@@ -195,26 +263,15 @@ async function askGroq(remoteJid, userText) {
 function localFallbackReply(text) {
   const low = text.toLowerCase().trim();
   if (/^(hola|buenas|hey|que tal|qué tal|hi|hello)\b/.test(low)) {
-    return '👋 ¡Hola! Soy el asistente de AssemblAI. Estoy conectado a la obra "Casa Patio" (Cuenca, 240 m²). ¿Qué deseas consultar?';
+    return '👋 ¡Hola! Soy el asistente de AssemblAI. Tengo cargadas las obras de ejemplo (Casa Patio, Casa en la playa, Casa de 2 pisos y Edificio pequeño). ¿Cuál deseas revisar?';
   }
   if (/material|stock|cemento|bloque|acero|arena|pvc/.test(low)) {
-    return '🧱 Stock en Casa Patio:\n• Cemento: 126/180 sacos\n• Bloque: 1,470/2,200 unid.\n• Acero: 510/680 kg\n• Arena: 12/18 m³';
-  }
-  if (/parte|bitacora|bitácora|ultimo|último|ayer|costo/.test(low)) {
-    return '📋 Último parte (2026-11-27):\n• Mampostería: 38 m² ($96)\n• Nota: Muros del ala norte. Falta recibir bloque para el área del patio.';
+    return '🧱 Stock en Casa Patio (ejemplo):\n• Cemento: 126/180 sacos\n• Bloque: 1,470/2,200 unid.\n• Acero: 510/680 kg\n• Arena: 12/18 m³';
   }
   return '📊 Casa Patio (Cuenca, 240 m²):\n• Cimentación y estructura: 100/240 m² (42%)\n• Mampostería: 38/185 m² (21%)\n• Instalaciones y acabados: 0/240 m²';
 }
 
-/**
- * Punto de extensión para conectar la lógica personalizada del bot.
- */
-async function handleIncomingMessage(sock, msg, text) {
-  const remoteJid = msg.key.remoteJid;
-  if (!remoteJid || !text) return;
-
-  logger.info({ from: remoteJid, text }, 'Mensaje entrante recibido');
-
+async function processUserQuery(sock, msg, remoteJid, text) {
   if (BOT_ENDPOINT_URL) {
     const reply = await forwardToWebEndpoint({
       from: remoteJid,
@@ -248,9 +305,82 @@ async function handleIncomingMessage(sock, msg, text) {
   }
 }
 
-/**
- * Inicia y mantiene la conexión de WhatsApp con Baileys.
- */
+async function handleIncomingMessage(sock, msg) {
+  const remoteJid = msg.key.remoteJid;
+  if (!remoteJid) return;
+
+  // 1. Si llega un audio / nota de voz, transcribir con Groq Whisper y pedir confirmación
+  if (msg.message?.audioMessage) {
+    if (!GROQ_TRANSCRIPTION_API_KEY) {
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '⚠️ No hay clave de transcripción de audio configurada todavía. Por favor escribe tu mensaje.',
+        msg
+      );
+      return;
+    }
+    try {
+      const transcript = await transcribeAudioMessage(sock, msg);
+      if (!transcript) {
+        await sendSafeReply(
+          sock,
+          remoteJid,
+          '🎙️ No pude entender el audio con claridad. ¿Puedes escribirlo o enviarlo de nuevo?',
+          msg
+        );
+        return;
+      }
+      pendingAudioByJid.set(remoteJid, transcript);
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        `🎙️ Escuché esto:\n"${transcript}"\n\n¿Quisiste decir esto?\n1️⃣ *Sí* — Responder con esto\n2️⃣ *No* — Editar escribiendo`,
+        msg
+      );
+    } catch (err) {
+      logger.error({ err, from: remoteJid }, 'Error transcribiendo audio');
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '⚠️ No pude transcribir ese audio en este momento. Puedes escribir tu consulta directamente.',
+        msg
+      );
+    }
+    return;
+  }
+
+  const text = extractMessageText(msg);
+  if (!text) return;
+
+  logger.info({ from: remoteJid, text }, 'Mensaje entrante recibido');
+
+  // 2. Verificar si hay una transcripción pendiente de confirmar (Sí / No)
+  const pendingTranscript = pendingAudioByJid.get(remoteJid);
+  if (pendingTranscript) {
+    const norm = text.toLowerCase().trim();
+    if (/^(1|si|sí|yes|ok|correcto|confirmo|confirmar)\b/.test(norm)) {
+      pendingAudioByJid.delete(remoteJid);
+      await processUserQuery(sock, msg, remoteJid, pendingTranscript);
+      return;
+    }
+    if (/^(2|no|nel|incorrecto|editar|corregir)\b/.test(norm)) {
+      pendingAudioByJid.delete(remoteJid);
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '✏️ Si no quisiste decir esto, puedes editarlo escribiendo tu mensaje.',
+        msg
+      );
+      return;
+    }
+    // Si escribió directamente un texto nuevo, lo toma como su mensaje editado
+    pendingAudioByJid.delete(remoteJid);
+  }
+
+  await processUserQuery(sock, msg, remoteJid, text);
+}
+
 async function startWhatsAppBot() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -318,11 +448,8 @@ async function startWhatsAppBot() {
         continue;
       }
 
-      const text = extractMessageText(msg);
-      if (!text) continue;
-
       try {
-        await handleIncomingMessage(sock, msg, text);
+        await handleIncomingMessage(sock, msg);
       } catch (err) {
         logger.error(
           { err, from: msg.key.remoteJid },
@@ -333,9 +460,6 @@ async function startWhatsAppBot() {
   });
 }
 
-/**
- * Levanta el servidor HTTP con Express para health checks y keep-alive 24/7.
- */
 function startHttpServer() {
   const app = express();
 
