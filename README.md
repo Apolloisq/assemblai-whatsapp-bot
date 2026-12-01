@@ -1,14 +1,52 @@
-# WhatsApp Bot 24/7 (Baileys + Express)
+# HAI — WhatsApp Bot 24/7 (`assemblai-whatsapp-bot`)
 
-Estructura base para un bot de WhatsApp 24/7 construido con **Node.js**, **@whiskeysockets/baileys**, **Express**, **qrcode-terminal** y **Pino**, listo para desplegar en **Render** y mantenerse activo mediante **UptimeRobot**.
+Conector conversacional de WhatsApp 24/7 para **HAI** (Planificación y Seguimiento de Obras AEC), desarrollado para el hackathon **ConstruThon (AECODE)** con **Node.js**, **@whiskeysockets/baileys**, **Express**, **Groq** y **Supabase**, desplegado en **Render** y monitoreado con **UptimeRobot**.
+
+> **Aviso de privacidad y origen de datos (Art. 2.7 y 7.5):** Las obras de ejemplo (`Casa Patio`, `Casa en la playa`, `Casa de 2 pisos`, `Edificio pequeño`) utilizan **datos ficticios/sintéticos** de demostración. Para el módulo de **gastos comparativos** en la plataforma web, se utilizan planos de referencia aportados y autorizados por un integrante del equipo (sin exponer información confidencial, credenciales ni datos personales sensibles de clientes).
+
+---
+
+## Avances implementados
+
+1. **Asistente de obra con Groq (`openai/gpt-oss-20b`):** Responde consultas sobre avance, materiales, presupuesto y partes diarios usando las 4 obras de ejemplo y los proyectos nuevos guardados en **Supabase**.
+2. **Transcripción de notas de voz con confirmación humana:**
+   - Descarga notas de voz (incluyendo mensajes temporales/`viewOnce`) y las transcribe con **Groq Whisper** (`whisper-large-v3-turbo`).
+   - Antes de consultar a la IA, pregunta **`¿Quisiste decir esto?`** con opciones **`1️⃣ Sí`** / **`2️⃣ No`** (o permite corregir escribiendo directamente), evitando errores de interpretación y uso excesivo/automático de IA.
+3. **Protección anti-ban en WhatsApp:** Cooldown por chat, límite de mensajes por minuto, indicador de escritura (`composing`), descarte de grupos/estados y respuestas concisas.
+4. **Endpoints de operación y monitoreo:**
+   - `GET /ping`: Responde `200 OK` (`{ "status": "ok", "alive": true }`) para mantener el servicio activo con **UptimeRobot** cada 5 minutos.
+   - `GET /qr?token=<QR_TOKEN>`: Renderiza el código QR en SVG para vincular **WhatsApp > Dispositivos vinculados** desde el navegador.
+5. **Herramientas de IA empleadas en el desarrollo (Art. 7):** **Antigravity** y **Codex**.
+
+---
 
 ## Estructura del proyecto
 
-- `server.js`: Punto de entrada principal (levanta el servidor Express y la sesión de Baileys).
+- `server.js`: Servidor Express (`/ping`, `/qr`), sesión de Baileys (`fetchLatestWaWebVersion` con fallback actual), transcripción Groq Whisper, confirmación `Sí`/`No`, consulta a Supabase y anti-ban.
 - `package.json`: Dependencias y script `"start": "node server.js"`.
-- `render.yaml`: Configuración lista para crear un Web Service en Render.
-- `.env.example`: Plantilla de variables de entorno.
-- `.gitignore`: Excluye `node_modules/`, `.env` y la carpeta de sesión local de Baileys (`auth_info_baileys/`).
+- `render.yaml`: Configuración para desplegar como Web Service en Render.
+- `.env.example`: Plantilla de variables de entorno (sin secretos reales).
+- `.gitignore`: Excluye `node_modules/`, `.env` y `auth_info_baileys/`.
+
+---
+
+## Variables de entorno (`.env` / Render)
+
+| Variable | Uso |
+|---|---|
+| `PORT` | Puerto HTTP (Render asigna `PORT` automáticamente; `3000` por defecto) |
+| `SESSION_DIR` | Carpeta de sesión multi-archivo de Baileys (`auth_info_baileys`) |
+| `LOG_LEVEL` | Nivel de logs de Pino (`info` por defecto) |
+| `GROQ_API_KEY` | API Key de Groq para respuestas de obra |
+| `GROQ_MODEL` | Modelo de chat (`openai/gpt-oss-20b` por defecto) |
+| `GROQ_TRANSCRIPTION_API_KEY` | API Key de Groq para transcripción de audios (opcional; usa `GROQ_API_KEY` si está vacía) |
+| `GROQ_WHISPER_MODEL` | Modelo Whisper (`whisper-large-v3-turbo` por defecto) |
+| `SUPABASE_URL` | URL del proyecto Supabase para leer obras nuevas creadas desde la web |
+| `SUPABASE_KEY` | Clave API de Supabase |
+| `QR_TOKEN` | Token privado para acceder a `GET /qr?token=...` |
+| `BOT_ENDPOINT_URL` | Endpoint web externo opcional si se delega la respuesta |
+
+---
 
 ## Configuración local
 
@@ -24,56 +62,6 @@ Estructura base para un bot de WhatsApp 24/7 construido con **Node.js**, **@whis
    ```bash
    npm start
    ```
-4. Escanea el código QR que aparece en la consola desde **WhatsApp > Dispositivos vinculados**.
+4. Escanea el QR desde **WhatsApp > Dispositivos vinculados** (en consola o en `/qr?token=<QR_TOKEN>`).
 
-La sesión se guardará localmente en la carpeta indicada por `SESSION_DIR` (`auth_info_baileys/` por defecto) usando `useMultiFileAuthState`. Si la conexión se cae, el bot intentará reconectarse automáticamente, excepto cuando la sesión se cierre manualmente (`DisconnectReason.loggedOut`).
-
-## Conexión a tu endpoint web
-
-En `server.js`, `handleIncomingMessage(sock, msg, text)` ya viene preparada para reenviar cada mensaje entrante a tu endpoint web cuando defines `BOT_ENDPOINT_URL` en `.env` (o en las variables de entorno de Render):
-
-- **Petición saliente:** `POST` a `BOT_ENDPOINT_URL` con `Content-Type: application/json` (y `Authorization: Bearer <BOT_ENDPOINT_TOKEN>` si `BOT_ENDPOINT_TOKEN` está configurado):
-  ```json
-  {
-    "from": "51999999999@s.whatsapp.net",
-    "pushName": "Nombre",
-    "text": "Hola",
-    "messageId": "BAE5...",
-    "timestamp": 1732920000
-  }
-  ```
-- **Respuesta esperada:** Si tu endpoint responde JSON con `reply`, `text` o `message` (string no vacío), el bot enviará ese texto automáticamente al remitente en WhatsApp.
-- Si `BOT_ENDPOINT_URL` está vacío, el bot responde únicamente al comando de prueba `!ping` (`pong`).
-
-## Keep-Alive 24/7 con UptimeRobot (Endpoint `/ping`)
-
-El servidor Express expone el endpoint:
-
-- **Método y ruta:** `GET /ping`
-- **Respuesta esperada:** HTTP `200 OK`
-  ```json
-  { "status": "ok", "alive": true }
-  ```
-
-### Cómo configurarlo en UptimeRobot
-
-En el plan gratuito de Render, el servicio entra en reposo tras ~15 minutos sin tráfico HTTP entrante. Para mantenerlo despierto 24/7:
-
-1. Crea una cuenta en [UptimeRobot](https://uptimerobot.com/).
-2. Haz clic en **Add New Monitor**.
-3. Configura el monitor con estos valores:
-   - **Monitor Type:** `HTTP(s)`
-   - **Friendly Name:** `WhatsApp Bot 24/7`
-   - **URL (or IP):** `https://<tu-servicio>.onrender.com/ping`
-   - **Monitoring Interval:** `5 minutes` (cada 5 minutos)
-4. Guarda el monitor. UptimeRobot enviará una petición `GET /ping` cada 5 minutos y mantendrá el servidor activo.
-
-## Despliegue en Render
-
-El archivo `render.yaml` ya incluye la configuración lista para conectar el repositorio como **Web Service** en Render:
-
-- **Build Command:** `npm install`
-- **Start Command:** `npm start`
-- **Health Check Path:** `/ping`
-
-> **Nota sobre persistencia en Render:** El sistema de archivos del plan gratuito en Render es efímero. Si el servicio se reinicia o redespliega, deberás volver a escanear el QR desde los logs de Render o adjuntar un disco persistente (Persistent Disk) montado en la ruta de `SESSION_DIR`.
+> **Nota sobre persistencia en Render (Plan Free):** El sistema de archivos del plan gratuito en Render es efímero. Tras cada redeploy o reinicio, vuelve a escanear el QR en `/qr?token=<QR_TOKEN>`.
