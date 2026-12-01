@@ -401,6 +401,8 @@ async function handleIncomingMessage(sock, msg) {
   await processUserQuery(sock, msg, remoteJid, text);
 }
 
+const WA_WEB_VERSION_FALLBACK = [2, 3000, 1056616254];
+
 async function getLatestWaVersion() {
   try {
     const waWeb = await fetchLatestWaWebVersion({});
@@ -410,8 +412,7 @@ async function getLatestWaVersion() {
   } catch (error) {
     logger.warn({ error: error.message }, 'fetchLatestWaWebVersion falló; usando fallback');
   }
-  const { version } = await fetchLatestBaileysVersion();
-  return version;
+  return WA_WEB_VERSION_FALLBACK;
 }
 
 async function startWhatsAppBot() {
