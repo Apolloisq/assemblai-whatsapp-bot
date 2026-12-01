@@ -105,8 +105,24 @@ async function sendSafeReply(sock, remoteJid, text, quotedMsg) {
   }
 }
 
+function unwrapMessageContent(rawContent) {
+  let content = rawContent;
+  while (content) {
+    if (content.ephemeralMessage?.message) {
+      content = content.ephemeralMessage.message;
+    } else if (content.viewOnceMessage?.message) {
+      content = content.viewOnceMessage.message;
+    } else if (content.viewOnceMessageV2?.message) {
+      content = content.viewOnceMessageV2.message;
+    } else {
+      break;
+    }
+  }
+  return content || null;
+}
+
 function extractMessageText(msg) {
-  const content = msg.message;
+  const content = unwrapMessageContent(msg.message);
   if (!content) return '';
 
   return (
@@ -123,7 +139,7 @@ function extractMessageText(msg) {
 /**
  * Descarga un mensaje de audio de WhatsApp y lo transcribe con Groq Whisper.
  */
-async function transcribeAudioMessage(sock, msg) {
+async function transcribeAudioMessage(sock, msg, audioMsg) {
   const audioBuffer = await downloadMediaMessage(
     msg,
     'buffer',
@@ -131,7 +147,7 @@ async function transcribeAudioMessage(sock, msg) {
     { logger: baileysLogger, reuploadRequest: sock.updateMediaMessage }
   );
 
-  const mime = msg.message?.audioMessage?.mimetype || 'audio/ogg';
+  const mime = audioMsg?.mimetype || 'audio/ogg';
   const ext = mime.includes('mp4') || mime.includes('m4a') ? 'm4a' : 'ogg';
   const form = new FormData();
   form.append('file', new Blob([audioBuffer], { type: mime }), `audio.${ext}`);
@@ -309,8 +325,11 @@ async function handleIncomingMessage(sock, msg) {
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid) return;
 
+  const content = unwrapMessageContent(msg.message);
+  const audioMsg = content?.audioMessage;
+
   // 1. Si llega un audio / nota de voz, transcribir con Groq Whisper y pedir confirmación
-  if (msg.message?.audioMessage) {
+  if (audioMsg) {
     if (!GROQ_TRANSCRIPTION_API_KEY) {
       await sendSafeReply(
         sock,
@@ -321,7 +340,7 @@ async function handleIncomingMessage(sock, msg) {
       return;
     }
     try {
-      const transcript = await transcribeAudioMessage(sock, msg);
+      const transcript = await transcribeAudioMessage(sock, msg, audioMsg);
       if (!transcript) {
         await sendSafeReply(
           sock,
