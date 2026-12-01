@@ -8,6 +8,7 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 
@@ -400,9 +401,23 @@ async function handleIncomingMessage(sock, msg) {
   await processUserQuery(sock, msg, remoteJid, text);
 }
 
+async function getLatestWaVersion() {
+  try {
+    const waWeb = await fetchLatestWaWebVersion({});
+    if (Array.isArray(waWeb?.version) && waWeb.version.length === 3) {
+      return waWeb.version;
+    }
+  } catch (error) {
+    logger.warn({ error: error.message }, 'fetchLatestWaWebVersion falló; usando fallback');
+  }
+  const { version } = await fetchLatestBaileysVersion();
+  return version;
+}
+
 async function startWhatsAppBot() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await getLatestWaVersion();
+  logger.info({ version }, 'Iniciando socket de WhatsApp');
 
   const sock = makeWASocket({
     version,
