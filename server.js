@@ -406,9 +406,10 @@ const WA_WEB_VERSION_FALLBACK = [2, 3000, 1056616254];
 async function getLatestWaVersion() {
   try {
     const waWeb = await fetchLatestWaWebVersion({});
-    if (Array.isArray(waWeb?.version) && waWeb.version.length === 3) {
+    if (waWeb?.isLatest && Array.isArray(waWeb?.version) && waWeb.version.length === 3) {
       return waWeb.version;
     }
+    logger.warn({ waWeb }, 'fetchLatestWaWebVersion no devolvió isLatest=true; usando fallback');
   } catch (error) {
     logger.warn({ error: error.message }, 'fetchLatestWaWebVersion falló; usando fallback');
   }
