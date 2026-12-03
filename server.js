@@ -21,6 +21,8 @@ const GROQ_TRANSCRIPTION_API_KEY =
 const GROQ_MODEL = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-20b';
 const GROQ_WHISPER_MODEL =
   process.env.GROQ_WHISPER_MODEL?.trim() || 'whisper-large-v3-turbo';
+const GROQ_VISION_MODEL =
+  process.env.GROQ_VISION_MODEL?.trim() || 'qwen/qwen3.8-27b';
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_TRANSCRIPTION_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const SUPABASE_URL = process.env.SUPABASE_URL?.trim() || '';
@@ -29,6 +31,8 @@ const BOT_ENDPOINT_URL = process.env.BOT_ENDPOINT_URL?.trim() || '';
 const BOT_ENDPOINT_TOKEN = process.env.BOT_ENDPOINT_TOKEN?.trim() || '';
 const BOT_ENDPOINT_TIMEOUT_MS = Number(process.env.BOT_ENDPOINT_TIMEOUT_MS) || 15000;
 const QR_TOKEN = process.env.QR_TOKEN?.trim() || '';
+const POWERBI_TOKEN = process.env.POWERBI_TOKEN?.trim() || QR_TOKEN;
+const POWERBI_PUSH_URL = process.env.POWERBI_PUSH_URL?.trim() || '';
 const RECONNECT_DELAY_MS = 3000;
 
 let latestQr = '';
@@ -42,6 +46,8 @@ const MAX_TYPING_DELAY_MS = 1800;
 const lastReplyByJid = new Map();
 const chatHistoryByJid = new Map();
 const pendingAudioByJid = new Map();
+const pendingImageByJid = new Map();
+const recentWhatsappNotes = [];
 let globalReplyTimestamps = [];
 
 const logger = pino({ level: LOG_LEVEL });
@@ -169,6 +175,265 @@ async function transcribeAudioMessage(sock, msg, audioMsg) {
 
   const data = await response.json();
   return (data?.text || '').trim();
+}
+
+/**
+ * Descarga una imagen de WhatsApp y transcribe su texto/apuntes usando la clave de transcripción + Groq Vision.
+ */
+async function transcribeImageMessage(sock, msg, imageMsg) {
+  const imageBuffer = await downloadMediaMessage(
+    msg,
+    'buffer',
+    {},
+    { logger: baileysLogger, reuploadRequest: sock.updateMediaMessage }
+  );
+
+  const mime = imageMsg?.mimetype || 'image/jpeg';
+  const dataUrl = `data:${mime};base64,${imageBuffer.toString('base64')}`;
+
+  const response = await fetch(GROQ_API_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${GROQ_TRANSCRIPTION_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: GROQ_VISION_MODEL,
+      temperature: 0.1,
+      max_completion_tokens: 700,
+      reasoning_effort: 'none',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Transcribe con precisión TODO el texto, números, medidas, listas o apuntes visibles en esta imagen (incluyendo letra manuscrita). Devuelve únicamente el texto transcrito, respetando líneas y viñetas, sin inventar nada.',
+            },
+            {
+              type: 'image_url',
+              image_url: { url: dataUrl },
+            },
+          ],
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(30000),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`Groq Vision HTTP ${response.status}: ${errText.slice(0, 200)}`);
+  }
+
+  const data = await response.json();
+  return (data?.choices?.[0]?.message?.content || '').trim();
+}
+
+/**
+ * Envía un registro a Power BI Streaming/Push Dataset si POWERBI_PUSH_URL está configurado.
+ */
+async function pushToPowerBI(row) {
+  if (!POWERBI_PUSH_URL) return;
+  try {
+    await fetch(POWERBI_PUSH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify([row]),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    logger.warn({ err }, 'No se pudo enviar evento a POWERBI_PUSH_URL');
+  }
+}
+
+/**
+ * Guarda apuntes transcritos/organizados en memoria y en Supabase (whatsapp_notes) para Power BI.
+ */
+async function saveWhatsappNote({
+  senderJid,
+  sourceType = 'image',
+  rawTranscript,
+  organizedSummary = '',
+  actionTaken = '',
+  projectName = '',
+}) {
+  const entry = {
+    id: `note_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    sender_jid: senderJid,
+    source_type: sourceType,
+    raw_transcript: rawTranscript,
+    organized_summary: organizedSummary,
+    action_taken: actionTaken,
+    project_name: projectName || 'General',
+    created_at: new Date().toISOString(),
+  };
+
+  recentWhatsappNotes.unshift(entry);
+  if (recentWhatsappNotes.length > 50) {
+    recentWhatsappNotes.length = 50;
+  }
+
+  if (SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const url = `${SUPABASE_URL.replace(/\/$/, '')}/rest/v1/whatsapp_notes`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({
+          sender_jid: entry.sender_jid,
+          source_type: entry.source_type,
+          raw_transcript: entry.raw_transcript,
+          organized_summary: entry.organized_summary,
+          action_taken: entry.action_taken,
+          project_name: entry.project_name,
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) {
+        logger.warn({ status: res.status }, 'No se pudo guardar nota en Supabase whatsapp_notes');
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Error guardando nota en Supabase');
+    }
+  }
+
+  await pushToPowerBI(entry);
+  return entry;
+}
+
+const SAMPLE_POWERBI_PROJECTS = [
+  {
+    id: 'sample_casa_patio',
+    name: 'Casa Patio',
+    type: 'Casa pequeña (1 planta)',
+    location: 'Cuenca, Ecuador',
+    area: 240,
+    area_unit: 'm²',
+    budget: 48600,
+    currency: 'USD',
+    crew_size: 8,
+    progress_pct: 21,
+    is_sample: true,
+  },
+  {
+    id: 'sample_casa_playa',
+    name: 'Casa en la playa',
+    type: 'Vivienda unifamiliar',
+    location: 'Salinas, Ecuador',
+    area: 140,
+    area_unit: 'm²',
+    budget: 62500,
+    currency: 'USD',
+    crew_size: 7,
+    progress_pct: 15,
+    is_sample: true,
+  },
+  {
+    id: 'sample_casa_2_pisos',
+    name: 'Casa de 2 pisos',
+    type: 'Vivienda 2 niveles',
+    location: 'Quito, Ecuador',
+    area: 260,
+    area_unit: 'm²',
+    budget: 98500,
+    currency: 'USD',
+    crew_size: 10,
+    progress_pct: 32,
+    is_sample: true,
+  },
+  {
+    id: 'sample_edificio_pequeno',
+    name: 'Edificio pequeño',
+    type: 'Edificio 4 niveles',
+    location: 'Loja, Ecuador',
+    area: 680,
+    area_unit: 'm²',
+    budget: 286000,
+    currency: 'USD',
+    crew_size: 14,
+    progress_pct: 33,
+    is_sample: true,
+  },
+];
+
+async function fetchSupabaseTable(table, query = 'select=*&limit=200') {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return [];
+  try {
+    const url = `${SUPABASE_URL.replace(/\/$/, '')}/rest/v1/${table}?${query}`;
+    const res = await fetch(url, {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
+  } catch (err) {
+    logger.warn({ err, table }, 'Error consultando tabla Supabase para Power BI');
+    return [];
+  }
+}
+
+async function buildPowerBIDataset() {
+  const [dbProjects, dbActivities, dbMaterials, dbReports, dbNotes] = await Promise.all([
+    fetchSupabaseTable('projects', 'select=*&order=created_at.desc&limit=100'),
+    fetchSupabaseTable('project_activities', 'select=*&limit=500'),
+    fetchSupabaseTable('project_materials', 'select=*&limit=500'),
+    fetchSupabaseTable('daily_reports', 'select=*&order=report_date.desc&limit=200'),
+    fetchSupabaseTable('whatsapp_notes', 'select=*&order=created_at.desc&limit=100'),
+  ]);
+
+  const projects = dbProjects.length ? dbProjects : SAMPLE_POWERBI_PROJECTS;
+  const projectMap = new Map(projects.map((p) => [p.id, p.name]));
+
+  const activities = dbActivities.map((a) => ({
+    ...a,
+    project_name: projectMap.get(a.project_id) || 'Obra',
+    progress_pct: a.qty ? Math.round(((a.done || 0) / a.qty) * 1000) / 10 : 0,
+  }));
+
+  const materials = dbMaterials.map((m) => ({
+    ...m,
+    project_name: projectMap.get(m.project_id) || 'Obra',
+    total_cost: Number(m.qty || 0) * Number(m.unit_cost || 0),
+    stock_pct: m.qty ? Math.round(((m.stock || 0) / m.qty) * 1000) / 10 : 0,
+  }));
+
+  const daily_reports = dbReports.map((r) => ({
+    ...r,
+    project_name: projectMap.get(r.project_id) || 'Obra',
+  }));
+
+  const seenNoteIds = new Set(dbNotes.map((n) => n.id));
+  const whatsapp_notes = [
+    ...dbNotes,
+    ...recentWhatsappNotes.filter((n) => !seenNoteIds.has(n.id)),
+  ];
+
+  return {
+    generated_at: new Date().toISOString(),
+    source: 'HAI + WhatsApp Bot + Supabase',
+    counts: {
+      projects: projects.length,
+      activities: activities.length,
+      materials: materials.length,
+      daily_reports: daily_reports.length,
+      whatsapp_notes: whatsapp_notes.length,
+    },
+    projects,
+    activities,
+    materials,
+    daily_reports,
+    whatsapp_notes,
+  };
 }
 
 /**
@@ -328,6 +593,7 @@ async function handleIncomingMessage(sock, msg) {
 
   const content = unwrapMessageContent(msg.message);
   const audioMsg = content?.audioMessage;
+  const imageMsg = content?.imageMessage;
 
   // 1. Si llega un audio / nota de voz, transcribir con Groq Whisper y pedir confirmación
   if (audioMsg) {
@@ -370,17 +636,93 @@ async function handleIncomingMessage(sock, msg) {
     return;
   }
 
+  // 1b. Si llega una imagen, transcribir su texto/apuntes con la clave de transcripción y responder con la principal
+  if (imageMsg) {
+    if (!GROQ_TRANSCRIPTION_API_KEY) {
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '⚠️ No hay clave configurada para leer texto en imágenes todavía.',
+        msg
+      );
+      return;
+    }
+    try {
+      const caption = (imageMsg.caption || '').trim();
+      const transcript = await transcribeImageMessage(sock, msg, imageMsg);
+      if (!transcript) {
+        await sendSafeReply(
+          sock,
+          remoteJid,
+          '🖼️ No encontré texto o apuntes legibles en esta imagen. ¿Puedes enviar una foto más nítida o escribirme qué necesitas?',
+          msg
+        );
+        return;
+      }
+
+      let aiSummary = '';
+      if (GROQ_API_KEY) {
+        try {
+          const prompt = `El usuario envió una imagen con estos apuntes transcritos:\n"${transcript}"${caption ? `\nComentario del usuario: "${caption}"` : ''}\n\nResponde brevemente (2-3 líneas) interpretando de qué tratan estos apuntes en relación a obra/proyecto, sin inventar cifras.`;
+          aiSummary = (await askGroq(remoteJid, prompt)) || '';
+        } catch (err) {
+          logger.warn({ err, from: remoteJid }, 'No se pudo generar resumen inicial de imagen');
+        }
+      }
+
+      pendingImageByJid.set(remoteJid, {
+        transcript,
+        caption,
+        awaitingInstruction: false,
+      });
+
+      await saveWhatsappNote({
+        senderJid: remoteJid,
+        sourceType: 'image',
+        rawTranscript: transcript,
+        organizedSummary: aiSummary,
+        actionTaken: 'Transcrito (pendiente de confirmar/organizar)',
+      });
+
+      const preview = transcript.length > 420 ? `${transcript.slice(0, 420)}...` : transcript;
+      const body = [
+        `📝 *Esto es lo que leí en tus apuntes:*\n"${preview}"`,
+        aiSummary ? `💡 ${aiSummary}` : '',
+        '¿Leí bien estos apuntes?\n1️⃣ *Sí, organízalos* — Los ordeno por tareas, materiales o resumen\n2️⃣ *Comentar qué hacer* — Dime qué hacer con ellos o corrige el texto',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      await sendSafeReply(sock, remoteJid, body, msg);
+    } catch (err) {
+      logger.error({ err, from: remoteJid }, 'Error transcribiendo texto de imagen');
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '⚠️ No pude leer el texto de esa imagen en este momento. Puedes intentarlo de nuevo o escribir tus apuntes.',
+        msg
+      );
+    }
+    return;
+  }
+
   const text = extractMessageText(msg);
   if (!text) return;
 
   logger.info({ from: remoteJid, text }, 'Mensaje entrante recibido');
 
-  // 2. Verificar si hay una transcripción pendiente de confirmar (Sí / No)
+  // 2. Verificar si hay una transcripción de audio pendiente de confirmar (Sí / No)
   const pendingTranscript = pendingAudioByJid.get(remoteJid);
   if (pendingTranscript) {
     const norm = text.toLowerCase().trim();
     if (/^(1|si|sí|yes|ok|correcto|confirmo|confirmar)\b/.test(norm)) {
       pendingAudioByJid.delete(remoteJid);
+      await saveWhatsappNote({
+        senderJid: remoteJid,
+        sourceType: 'audio',
+        rawTranscript: pendingTranscript,
+        actionTaken: 'Confirmado por usuario',
+      });
       await processUserQuery(sock, msg, remoteJid, pendingTranscript);
       return;
     }
@@ -396,6 +738,64 @@ async function handleIncomingMessage(sock, msg) {
     }
     // Si escribió directamente un texto nuevo, lo toma como su mensaje editado
     pendingAudioByJid.delete(remoteJid);
+  }
+
+  // 2b. Verificar si hay apuntes de imagen pendientes de confirmar / organizar / comentar
+  const pendingImage = pendingImageByJid.get(remoteJid);
+  if (pendingImage) {
+    const norm = text.toLowerCase().trim();
+    if (!pendingImage.awaitingInstruction && /^(1|si|sí|organiza|organízalos|organizar|ordena|ordenar)\b/.test(norm)) {
+      pendingImageByJid.delete(remoteJid);
+      const organizePrompt = `Organiza estos apuntes transcritos de una imagen de forma clara y estructurada (Tareas/Actividades, Materiales/Cantidades, Costos o Pendientes) listos para reporte de obra y Power BI:\n\n"${pendingImage.transcript}"`;
+      const organized = GROQ_API_KEY
+        ? await askGroq(remoteJid, organizePrompt)
+        : `📋 Apuntes organizados:\n${pendingImage.transcript}`;
+      await saveWhatsappNote({
+        senderJid: remoteJid,
+        sourceType: 'image',
+        rawTranscript: pendingImage.transcript,
+        organizedSummary: organized || pendingImage.transcript,
+        actionTaken: 'Organizado por IA y guardado para Power BI',
+      });
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        organized || `📋 Apuntes organizados:\n${pendingImage.transcript}`,
+        msg
+      );
+      return;
+    }
+    if (!pendingImage.awaitingInstruction && /^(2|no|comentar|corregir|editar|hacer)\b/.test(norm)) {
+      pendingImage.awaitingInstruction = true;
+      pendingImageByJid.set(remoteJid, pendingImage);
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '✏️ Perfecto. Escríbeme qué quieres hacer con esos apuntes o qué parte debo corregir.',
+        msg
+      );
+      return;
+    }
+
+    pendingImageByJid.delete(remoteJid);
+    const customPrompt = `El usuario envió una imagen con estos apuntes:\n"${pendingImage.transcript}"\n\nAhora comenta/indica esto:\n"${text}"\n\nResponde y ejecuta lo que pide sobre esos apuntes.`;
+    const customReply = GROQ_API_KEY
+      ? await askGroq(remoteJid, customPrompt)
+      : `📝 Apuntes recibidos con tu indicación: ${text}`;
+    await saveWhatsappNote({
+      senderJid: remoteJid,
+      sourceType: 'image',
+      rawTranscript: pendingImage.transcript,
+      organizedSummary: customReply || '',
+      actionTaken: `Instrucción: ${text.slice(0, 120)}`,
+    });
+    await sendSafeReply(
+      sock,
+      remoteJid,
+      customReply || `📝 Apuntes actualizados según tu indicación.`,
+      msg
+    );
+    return;
   }
 
   await processUserQuery(sock, msg, remoteJid, text);
@@ -496,11 +896,57 @@ async function startWhatsAppBot() {
   });
 }
 
+function hasPowerBiAccess(req) {
+  if (!POWERBI_TOKEN) return true;
+  const headerToken = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim() || '';
+  return req.query.token === POWERBI_TOKEN || headerToken === POWERBI_TOKEN;
+}
+
 function startHttpServer() {
   const app = express();
 
   app.get('/ping', (_req, res) => {
     res.status(200).json({ status: 'ok', alive: true });
+  });
+
+  app.get('/api/powerbi/data', async (req, res) => {
+    if (!hasPowerBiAccess(req)) {
+      return res.status(403).json({ error: 'Token inválido para Power BI' });
+    }
+    const dataset = await buildPowerBIDataset();
+    res.status(200).json(dataset);
+  });
+
+  app.get('/api/powerbi/:table', async (req, res) => {
+    if (!hasPowerBiAccess(req)) {
+      return res.status(403).json({ error: 'Token inválido para Power BI' });
+    }
+    const tableMap = {
+      projects: 'projects',
+      activities: 'activities',
+      materials: 'materials',
+      daily_reports: 'daily_reports',
+      notes: 'whatsapp_notes',
+      whatsapp_notes: 'whatsapp_notes',
+    };
+    const key = tableMap[req.params.table];
+    if (!key) {
+      return res.status(404).json({ error: 'Tabla no encontrada' });
+    }
+    const dataset = await buildPowerBIDataset();
+    res.status(200).json(dataset[key]);
+  });
+
+  app.get('/powerbi', async (req, res) => {
+    if (!hasPowerBiAccess(req)) {
+      return res.status(403).send('Acceso denegado. Usa el enlace con ?token=...');
+    }
+    const dataset = await buildPowerBIDataset();
+    const tokenSuffix = POWERBI_TOKEN ? `?token=${encodeURIComponent(POWERBI_TOKEN)}` : '';
+    const baseUrl = `${req.protocol}://${req.get('host')}`;
+    res.status(200).send(
+      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Power BI × HAI WhatsApp Bot</title></head><body style="font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.5;background:#f7f7f4;color:#1c1917"><h2>Conectar Power BI con HAI + WhatsApp Bot</h2><p>En <strong>Power BI Desktop</strong> abre <em>Obtener datos → Web</em> y pega cualquiera de estas URLs JSON en tiempo real:</p><ul><li><strong>Proyectos:</strong> <code>${baseUrl}/api/powerbi/projects${tokenSuffix}</code> (${dataset.counts.projects} registros)</li><li><strong>Actividades:</strong> <code>${baseUrl}/api/powerbi/activities${tokenSuffix}</code> (${dataset.counts.activities} registros)</li><li><strong>Materiales:</strong> <code>${baseUrl}/api/powerbi/materials${tokenSuffix}</code> (${dataset.counts.materials} registros)</li><li><strong>Partes diarios:</strong> <code>${baseUrl}/api/powerbi/daily_reports${tokenSuffix}</code> (${dataset.counts.daily_reports} registros)</li><li><strong>Apuntes / Notas de WhatsApp (imágenes y audios):</strong> <code>${baseUrl}/api/powerbi/notes${tokenSuffix}</code> (${dataset.counts.whatsapp_notes} registros)</li></ul><p><strong>Dataset completo combinado:</strong> <code>${baseUrl}/api/powerbi/data${tokenSuffix}</code></p></body></html>`
+    );
   });
 
   app.get('/qr', async (req, res) => {
