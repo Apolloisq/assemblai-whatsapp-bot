@@ -274,15 +274,26 @@ async function transcribeImageMessage(sock, msg, imageMsg) {
     body: JSON.stringify({
       model: GROQ_VISION_MODEL,
       temperature: 0.1,
-      max_completion_tokens: 700,
-      reasoning_effort: 'none',
+      max_completion_tokens: 900,
+      reasoning_effort: 'default',
       messages: [
+        {
+          role: 'system',
+          content:
+            'Eres un especialista en paleografía moderna y transcripción de apuntes manuscritos en español, especialmente notas rápidas o letra corrida/apretada de maestros de obra e ingenieros en cuadernos cuadriculados o boletas. ' +
+            'REGLAS ESTRICTAS:\n' +
+            '1) Primero verifica la orientación de la foto (puede estar girada 90°, 180° o 270°) y léela en su sentido correcto.\n' +
+            '2) Analiza los trazos letra por letra buscando coherencia real en español (materiales, medidas, cantidades, costos, observaciones o texto general). No fuerces palabras tecnológicas si el apunte trata de otro tema.\n' +
+            '3) Reconoce abreviaturas comunes de obra (m2, m3, kg, sacos, und, c/, S/, $, h, maestro, fierro, cemento, arena, ladrillo, etc.).\n' +
+            '4) NUNCA inventes ni adivines palabras sin sustento visual; si una palabra o cifra es realmente borrosa o ilegible, escribe [ilegible] o (? ).\n' +
+            '5) Devuelve únicamente el texto transcrito, respetando líneas y viñetas.',
+        },
         {
           role: 'user',
           content: [
             {
               type: 'text',
-              text: 'Transcribe con precisión TODO el texto, números, medidas, listas o apuntes visibles en esta imagen (incluyendo letra manuscrita). Devuelve únicamente el texto transcrito, respetando líneas y viñetas, sin inventar nada.',
+              text: 'Lee cuidadosamente esta imagen (incluso si está rotada o escrita rápido a mano) y transcribe todo el texto visible.',
             },
             {
               type: 'image_url',
