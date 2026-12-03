@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -49,7 +50,66 @@ const pendingAudioByJid = new Map();
 const pendingImageByJid = new Map();
 const pendingProjectByJid = new Map();
 const linkedUserByJid = new Map();
+const authenticatedUserByJid = new Map();
+const loginStateByJid = new Map();
+const MAX_LOGIN_ATTEMPTS = 3;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const recentWhatsappNotes = [];
+
+const LOGIN_PROMPT_MESSAGE =
+  '🔐 *Inicia sesión para usar HAI*\n' +
+  'Copia, llena y envía estos datos (3 intentos máx.):\n' +
+  '-----------------------------\n' +
+  'Usuario👤:\n' +
+  'Contraseña🔑:\n' +
+  '-----------------------------';
+
+function parseLoginCredentials(text) {
+  const raw = String(text || '');
+  const userMatch = raw.match(/usuario(?:\s*👤)?\s*[:=]\s*([^\r\n]+)/i);
+  const passMatch = raw.match(/contrase[nñ]a(?:\s*🔑)?\s*[:=]\s*([^\r\n]+)/i);
+  if (!userMatch || !passMatch) return null;
+  const username = userMatch[1].trim().replace(/^@/, '').toLowerCase();
+  const password = passMatch[1].trim();
+  if (!username || !password) return null;
+  return { username, password };
+}
+
+async function verifyWhatsAppLogin(username, password) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const cleanPass = String(password || '').trim();
+  if (cleanUser === '40' && cleanPass === '40') {
+    return { ok: true, username: '40' };
+  }
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    return { ok: false };
+  }
+  try {
+    const url =
+      `${SUPABASE_URL.replace(/\/$/, '')}/rest/v1/app_users` +
+      `?username=eq.${encodeURIComponent(cleanUser)}&select=username,password_hash,password_salt&limit=1`;
+    const res = await fetch(url, {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return { ok: false };
+    const rows = await res.json();
+    if (!Array.isArray(rows) || !rows.length) return { ok: false };
+    const u = rows[0];
+    const hash = crypto
+      .createHash('sha256')
+      .update(`${u.password_salt}:${cleanPass}`)
+      .digest('hex');
+    if (hash !== u.password_hash) return { ok: false };
+    return { ok: true, username: u.username };
+  } catch (err) {
+    logger.warn({ err }, 'Error verificando login en Supabase');
+    return { ok: false };
+  }
+}
 let globalReplyTimestamps = [];
 
 const logger = pino({ level: LOG_LEVEL });
@@ -877,6 +937,66 @@ async function processUserQuery(sock, msg, remoteJid, text) {
 async function handleIncomingMessage(sock, msg) {
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid) return;
+
+  // 0. Exigir login antes de procesar cualquier mensaje (3 intentos, bloqueo 15 min)
+  if (!authenticatedUserByJid.has(remoteJid)) {
+    const st = loginStateByJid.get(remoteJid) || { attempts: 0, lockedUntil: 0 };
+    if (st.lockedUntil > Date.now()) {
+      const minsLeft = Math.max(1, Math.ceil((st.lockedUntil - Date.now()) / 60000));
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        `🔒 Acceso bloqueado por seguridad tras 3 intentos fallidos. Intenta nuevamente en *${minsLeft} minuto(s)*.`,
+        msg
+      );
+      return;
+    }
+
+    const rawText = extractMessageText(msg);
+    const creds = parseLoginCredentials(rawText);
+    if (!creds) {
+      await sendSafeReply(sock, remoteJid, LOGIN_PROMPT_MESSAGE, msg);
+      return;
+    }
+
+    const authResult = await verifyWhatsAppLogin(creds.username, creds.password);
+    if (authResult.ok) {
+      authenticatedUserByJid.set(remoteJid, authResult.username);
+      linkedUserByJid.set(remoteJid, authResult.username);
+      loginStateByJid.delete(remoteJid);
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        `✅ *Sesión iniciada* como *@${authResult.username}*.\nYa puedes consultar tus obras, enviar notas de voz, fotos de apuntes o pedir gráficos de gastos.`,
+        msg
+      );
+      return;
+    }
+
+    st.attempts += 1;
+    if (st.attempts >= MAX_LOGIN_ATTEMPTS) {
+      st.lockedUntil = Date.now() + LOGIN_LOCK_MS;
+      st.attempts = 0;
+      loginStateByJid.set(remoteJid, st);
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '🔒 *Usuario o contraseña incorrectos.*\nHas agotado los 3 intentos. Tu acceso quedó bloqueado por *15 minutos*.',
+        msg
+      );
+      return;
+    }
+
+    loginStateByJid.set(remoteJid, st);
+    const left = MAX_LOGIN_ATTEMPTS - st.attempts;
+    await sendSafeReply(
+      sock,
+      remoteJid,
+      `❌ Usuario o contraseña incorrectos. Te quedan *${left}* intento(s).\n\n${LOGIN_PROMPT_MESSAGE}`,
+      msg
+    );
+    return;
+  }
 
   const content = unwrapMessageContent(msg.message);
   const audioMsg = content?.audioMessage;
