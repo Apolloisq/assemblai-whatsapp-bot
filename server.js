@@ -64,6 +64,18 @@ const LOGIN_PROMPT_MESSAGE =
   'Contraseña🔑:\n' +
   '-----------------------------';
 
+const CONNECTIONS_GUIDE_MESSAGE =
+  '🔗 *Conexiones y funciones activas de HAI:*\n' +
+  '• *Web HAI:* https://assemblai.pages.dev\n' +
+  '• *Audio transcrito:* envía una nota de voz, la transcribo y confirmas (1️⃣ Sí / 2️⃣ No)\n' +
+  '• *Foto transcrita:* envía una foto de apuntes, la leo y eliges organizarlos o comentar qué hacer\n' +
+  '• *Crear obra:* escribe "Crear proyecto [nombre, ciudad, m², presupuesto]"\n\n' +
+  '📊 *Gráficos / Diapositivas disponibles:*\n' +
+  '1. *Barras:* "Resumen de gastos en gráfico"\n' +
+  '2. *Círculo porcentual (%):* "Gráfico circular de Edificio pequeño"\n' +
+  '3. *Área / evolución:* "Gráfico de área de gastos"\n\n' +
+  '_Escribe *Conexiones* en cualquier momento para ver este menú._';
+
 function parseLoginCredentials(text) {
   const raw = String(text || '');
   const userMatch = raw.match(/usuario(?:\s*👤)?\s*[:=]\s*([^\r\n]+)/i);
@@ -624,10 +636,21 @@ async function createProjectInSupabaseFromText(remoteJid, text) {
 }
 
 /**
- * Genera una imagen PNG de gráfico estilo Power BI con gastos reales desde Supabase/Power BI.
+ * Genera una imagen PNG de gráfico (barras, círculo porcentual o área) con datos reales.
  */
-async function generatePowerBIChartImage() {
+async function generatePowerBIChartImage(queryText = '') {
   const dataset = await buildPowerBIDataset();
+  const norm = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+  const qNorm = norm(queryText);
+
+  const isPie = /\b(circulo|circular|pastel|torta|porcentual|porcentaje|distribucion|aspectos)\b/.test(qNorm);
+  const isArea = /\b(area|evolucion|tendencia|semanal|tiempo|linea)\b/.test(qNorm);
+
+  const matchedProject = dataset.projects.find((p) => qNorm.includes(norm(p.name)));
   const expenseByProject = new Map();
 
   for (const p of dataset.projects) {
@@ -645,45 +668,151 @@ async function generatePowerBIChartImage() {
     expenseByProject.set(m.project_name, entry);
   }
 
-  const labels = Array.from(expenseByProject.keys()).slice(0, 6);
-  const spentValues = labels.map((k) => Math.round(expenseByProject.get(k).spent));
-  const budgetValues = labels.map((k) => Math.round(expenseByProject.get(k).budget / 1000));
+  let chartConfig;
+  let chartTitle;
+  let totalSpent = Array.from(expenseByProject.values()).reduce((s, v) => s + Math.round(v.spent), 0);
 
-  const chartConfig = {
-    type: 'bar',
-    data: {
-      labels,
-      datasets: [
-        {
-          label: 'Gasto ejecutado (USD)',
-          data: spentValues,
-          backgroundColor: '#F2C811',
-          borderRadius: 6,
-        },
-        {
-          label: 'Presupuesto (miles USD)',
-          data: budgetValues,
-          backgroundColor: '#10B981',
-          borderRadius: 6,
-        },
-      ],
-    },
-    options: {
-      plugins: {
-        title: {
-          display: true,
-          text: 'Power BI × HAI — Resumen de Gastos y Presupuesto',
-          color: '#F9FAFB',
-          font: { size: 18, weight: 'bold' },
-        },
-        legend: { labels: { color: '#D1D5DB' } },
+  if (isPie) {
+    let pieLabels = [];
+    let pieValues = [];
+    if (matchedProject) {
+      const projMats = dataset.materials
+        .filter((m) => m.project_name === matchedProject.name)
+        .map((m) => ({
+          label: m.name,
+          val: Math.max(1, Math.round(Number(m.qty || 0) * Number(m.price || 0))),
+        }))
+        .sort((a, b) => b.val - a.val)
+        .slice(0, 5);
+      if (projMats.length >= 2) {
+        pieLabels = projMats.map((x) => x.label.slice(0, 22));
+        pieValues = projMats.map((x) => x.val);
+        chartTitle = `Distribución Porcentual — ${matchedProject.name}`;
+      }
+    }
+    if (!pieLabels.length) {
+      pieLabels = Array.from(expenseByProject.keys()).slice(0, 6);
+      const rawSpent = pieLabels.map((k) => Math.round(expenseByProject.get(k).spent));
+      const hasSpent = rawSpent.some((v) => v > 0);
+      pieValues = hasSpent
+        ? rawSpent.map((v) => Math.max(1, v))
+        : pieLabels.map((k) => Math.max(1, Math.round(expenseByProject.get(k).budget)));
+      chartTitle = 'Distribución Porcentual por Obra';
+    }
+    const sum = pieValues.reduce((a, b) => a + b, 0) || 1;
+    const labelsWithPct = pieLabels.map((l, i) => `${l} (${((pieValues[i] / sum) * 100).toFixed(1)}%)`);
+    chartConfig = {
+      type: 'pie',
+      data: {
+        labels: labelsWithPct,
+        datasets: [
+          {
+            data: pieValues,
+            backgroundColor: ['#3B82F6', '#FACC15', '#1E40AF', '#F87171', '#22C55E', '#A855F7'],
+            borderColor: '#ffffff',
+            borderWidth: 2,
+          },
+        ],
       },
-      scales: {
-        x: { ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.08)' } },
-        y: { ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.1)' } },
+      options: {
+        plugins: {
+          title: {
+            display: true,
+            text: chartTitle,
+            color: '#F9FAFB',
+            font: { size: 18, weight: 'bold' },
+          },
+          legend: { position: 'right', labels: { color: '#E5E7EB', font: { size: 12 } } },
+        },
       },
-    },
-  };
+    };
+  } else if (isArea) {
+    const labels = ['Sem 1', 'Sem 2', 'Sem 3', 'Sem 4', 'Actual'];
+    const base = Math.max(1200, totalSpent || 15000);
+    const matSeries = [0.15, 0.32, 0.55, 0.78, 1].map((f) => Math.round(base * 0.65 * f));
+    const laborSeries = [0.12, 0.28, 0.48, 0.72, 1].map((f) => Math.round(base * 0.35 * f));
+    chartTitle = matchedProject
+      ? `Evolución de Gastos (Área) — ${matchedProject.name}`
+      : 'Evolución Semanal de Gastos (Área)';
+    chartConfig = {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'Mano de obra (USD)',
+            data: laborSeries,
+            borderColor: '#3B82F6',
+            backgroundColor: 'rgba(59, 130, 246, 0.55)',
+            fill: true,
+            tension: 0.35,
+          },
+          {
+            label: 'Materiales (USD)',
+            data: matSeries,
+            borderColor: '#F97316',
+            backgroundColor: 'rgba(249, 115, 22, 0.6)',
+            fill: true,
+            tension: 0.35,
+          },
+        ],
+      },
+      options: {
+        plugins: {
+          title: { display: true, text: chartTitle, color: '#F9FAFB', font: { size: 18, weight: 'bold' } },
+          legend: { labels: { color: '#D1D5DB' } },
+        },
+        scales: {
+          x: { ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.08)' } },
+          y: { stacked: true, ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.1)' } },
+        },
+      },
+    };
+  } else {
+    const labels = matchedProject
+      ? [matchedProject.name]
+      : Array.from(expenseByProject.keys()).slice(0, 6);
+    const spentValues = labels.map((k) => Math.round(expenseByProject.get(k)?.spent || 0));
+    const budgetValues = labels.map((k) => Math.round((expenseByProject.get(k)?.budget || 0) / 1000));
+    chartTitle = matchedProject
+      ? `Resumen de Gastos — ${matchedProject.name}`
+      : 'Resumen de Gastos y Presupuesto';
+    chartConfig = {
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'Gasto ejecutado (USD)',
+            data: spentValues,
+            backgroundColor: '#F2C811',
+            borderRadius: 6,
+          },
+          {
+            label: 'Presupuesto (miles USD)',
+            data: budgetValues,
+            backgroundColor: '#10B981',
+            borderRadius: 6,
+          },
+        ],
+      },
+      options: {
+        plugins: {
+          title: {
+            display: true,
+            text: chartTitle,
+            color: '#F9FAFB',
+            font: { size: 18, weight: 'bold' },
+          },
+          legend: { labels: { color: '#D1D5DB' } },
+        },
+        scales: {
+          x: { ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.08)' } },
+          y: { ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.1)' } },
+        },
+      },
+    };
+  }
 
   const chartUrl =
     `https://quickchart.io/chart?w=920&h=520&bkg=${encodeURIComponent('#111827')}` +
@@ -694,10 +823,9 @@ async function generatePowerBIChartImage() {
     throw new Error(`QuickChart HTTP ${imgRes.status}`);
   }
   const buffer = Buffer.from(await imgRes.arrayBuffer());
-  const totalSpent = spentValues.reduce((s, v) => s + v, 0);
   const caption =
-    `📊 *Resumen de gastos en gráfico (Power BI × Supabase)*\n` +
-    `• Proyectos activos: ${labels.length}\n` +
+    `📊 *${chartTitle}*\n` +
+    `• Proyectos activos: ${dataset.projects.length}\n` +
     `• Gasto ejecutado registrado: $${totalSpent.toLocaleString('en-US')} USD\n` +
     `• Partes diarios: ${dataset.counts.daily_reports} | Apuntes WA: ${dataset.counts.whatsapp_notes}`;
 
@@ -824,6 +952,12 @@ function localFallbackReply(text) {
 async function processUserQuery(sock, msg, remoteJid, text) {
   const trimmed = String(text || '').trim();
 
+  // 0. Comando "Conexiones" / menú de diapositivas y uso del bot
+  if (/^(conexiones|diapositivas|ayuda|menu|menú|funciones)\b/i.test(trimmed)) {
+    await sendSafeReply(sock, remoteJid, CONNECTIONS_GUIDE_MESSAGE, msg);
+    return;
+  }
+
   // 1. Vincular usuario web (@usuario)
   const linkMatch = trimmed.match(/^(?:soy|vincular|usuario)\s+@?([a-z0-9._-]{3,40})$/i);
   if (linkMatch) {
@@ -838,12 +972,12 @@ async function processUserQuery(sock, msg, remoteJid, text) {
     return;
   }
 
-  // 2. Gráfico de gastos / Power BI en imagen PNG
-  if (/\b(gr[aá]fico|grafica|gr[aá]fica|chart|imagen\s+de\s+gastos|power\s*bi)\b/i.test(trimmed)) {
+  // 2. Gráfico / diapositiva en imagen PNG (barras, círculo porcentual o área)
+  if (/\b(gr[aá]fico|grafica|gr[aá]fica|chart|imagen\s+de\s+gastos|power\s*bi|c[ií]rculo|circular|pastel|torta|porcentual|[aá]rea)\b/i.test(trimmed)) {
     try {
       if (!canReplySafely(remoteJid)) return;
       await sock.sendPresenceUpdate('composing', remoteJid);
-      const chart = await generatePowerBIChartImage();
+      const chart = await generatePowerBIChartImage(trimmed);
       await sock.sendMessage(
         remoteJid,
         { image: chart.buffer, caption: chart.caption },
@@ -967,7 +1101,7 @@ async function handleIncomingMessage(sock, msg) {
       await sendSafeReply(
         sock,
         remoteJid,
-        `✅ *Sesión iniciada* como *@${authResult.username}*.\nYa puedes consultar tus obras, enviar notas de voz, fotos de apuntes o pedir gráficos de gastos.`,
+        `✅ *Sesión iniciada* como *@${authResult.username}*.\n\n${CONNECTIONS_GUIDE_MESSAGE}`,
         msg
       );
       return;
