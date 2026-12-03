@@ -47,6 +47,8 @@ const lastReplyByJid = new Map();
 const chatHistoryByJid = new Map();
 const pendingAudioByJid = new Map();
 const pendingImageByJid = new Map();
+const pendingProjectByJid = new Map();
+const linkedUserByJid = new Map();
 const recentWhatsappNotes = [];
 let globalReplyTimestamps = [];
 
@@ -437,6 +439,212 @@ async function buildPowerBIDataset() {
 }
 
 /**
+ * Extrae categorías de una obra desde texto libre usando Groq y las guarda en Supabase.
+ */
+async function createProjectInSupabaseFromText(remoteJid, text) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    throw new Error('Supabase no configurado en el servidor.');
+  }
+
+  let parsed = null;
+  if (GROQ_API_KEY) {
+    const res = await fetch(GROQ_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${GROQ_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: GROQ_MODEL,
+        temperature: 0.1,
+        max_tokens: 700,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Extrae los datos de una obra de construcción en JSON con estas claves exactas: ' +
+              '{"name":"string","type":"Vivienda nueva|Remodelación|Edificio|Obra civil","location":"string","area":number,"area_unit":"m²","budget":number,"currency":"USD","crew":number,' +
+              '"activities":[{"name":"string","qty":number,"unit":"m²|m³|unid.","rate":number,"done":0}],' +
+              '"materials":[{"name":"string","qty":number,"unit":"sacos|kg|m³|unid.","price":number,"stock":0}]}. ' +
+              'Si no se mencionan actividades o materiales, incluye 2 actividades/materiales típicos breves para esa obra. Responde SOLO JSON.',
+          },
+          { role: 'user', content: text },
+        ],
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const raw = data?.choices?.[0]?.message?.content || '{}';
+      parsed = JSON.parse(raw);
+    }
+  }
+
+  if (!parsed || !parsed.name) {
+    return { needsDetails: true };
+  }
+
+  const baseUrl = SUPABASE_URL.replace(/\/$/, '');
+  const sbHeaders = {
+    'Content-Type': 'application/json',
+    apikey: SUPABASE_KEY,
+    Authorization: `Bearer ${SUPABASE_KEY}`,
+  };
+  const clientId = `wa-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const linkedUsername = linkedUserByJid.get(remoteJid) || 'whatsapp';
+
+  const projRes = await fetch(`${baseUrl}/rest/v1/projects`, {
+    method: 'POST',
+    headers: { ...sbHeaders, Prefer: 'return=representation' },
+    body: JSON.stringify({
+      client_id: clientId,
+      username: linkedUsername,
+      name: String(parsed.name).slice(0, 160),
+      type: parsed.type || 'Vivienda nueva',
+      location: parsed.location || 'Por definir',
+      area: Number(parsed.area) || 0,
+      area_unit: parsed.area_unit || 'm²',
+      budget: Number(parsed.budget) || 0,
+      currency: parsed.currency || 'USD',
+      crew: Number(parsed.crew) || 4,
+      is_sample: false,
+    }),
+  });
+  const createdProj = await projRes.json();
+  if (!projRes.ok || !Array.isArray(createdProj) || !createdProj[0]?.id) {
+    throw new Error(createdProj?.message || 'Error guardando proyecto en Supabase');
+  }
+
+  const projectUuid = createdProj[0].id;
+  const activities = Array.isArray(parsed.activities) ? parsed.activities : [];
+  const materials = Array.isArray(parsed.materials) ? parsed.materials : [];
+
+  if (activities.length) {
+    await fetch(`${baseUrl}/rest/v1/project_activities`, {
+      method: 'POST',
+      headers: sbHeaders,
+      body: JSON.stringify(
+        activities.map((a) => ({
+          project_id: projectUuid,
+          name: String(a.name || 'Actividad'),
+          qty: Number(a.qty) || 0,
+          unit: a.unit || 'm²',
+          rate: Number(a.rate) || 10,
+          done: Number(a.done) || 0,
+        }))
+      ),
+    });
+  }
+
+  if (materials.length) {
+    await fetch(`${baseUrl}/rest/v1/project_materials`, {
+      method: 'POST',
+      headers: sbHeaders,
+      body: JSON.stringify(
+        materials.map((m) => ({
+          project_id: projectUuid,
+          name: String(m.name || 'Material'),
+          qty: Number(m.qty) || 0,
+          unit: m.unit || 'unid.',
+          price: Number(m.price) || 0,
+          stock: Number(m.stock) || 0,
+        }))
+      ),
+    });
+  }
+
+  return {
+    needsDetails: false,
+    project: createdProj[0],
+    activitiesCount: activities.length,
+    materialsCount: materials.length,
+    username: linkedUsername,
+  };
+}
+
+/**
+ * Genera una imagen PNG de gráfico estilo Power BI con gastos reales desde Supabase/Power BI.
+ */
+async function generatePowerBIChartImage() {
+  const dataset = await buildPowerBIDataset();
+  const expenseByProject = new Map();
+
+  for (const p of dataset.projects) {
+    expenseByProject.set(p.name, { spent: 0, budget: Number(p.budget) || 0 });
+  }
+  for (const r of dataset.daily_reports) {
+    const entry = expenseByProject.get(r.project_name) || { spent: 0, budget: 0 };
+    entry.spent += Number(r.cost) || 0;
+    expenseByProject.set(r.project_name, entry);
+  }
+  for (const m of dataset.materials) {
+    const entry = expenseByProject.get(m.project_name) || { spent: 0, budget: 0 };
+    const matUsed = Number(m.stock || 0) * Number(m.price || 0);
+    entry.spent += matUsed;
+    expenseByProject.set(m.project_name, entry);
+  }
+
+  const labels = Array.from(expenseByProject.keys()).slice(0, 6);
+  const spentValues = labels.map((k) => Math.round(expenseByProject.get(k).spent));
+  const budgetValues = labels.map((k) => Math.round(expenseByProject.get(k).budget / 1000));
+
+  const chartConfig = {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: 'Gasto ejecutado (USD)',
+          data: spentValues,
+          backgroundColor: '#F2C811',
+          borderRadius: 6,
+        },
+        {
+          label: 'Presupuesto (miles USD)',
+          data: budgetValues,
+          backgroundColor: '#10B981',
+          borderRadius: 6,
+        },
+      ],
+    },
+    options: {
+      plugins: {
+        title: {
+          display: true,
+          text: 'Power BI × HAI — Resumen de Gastos y Presupuesto',
+          color: '#F9FAFB',
+          font: { size: 18, weight: 'bold' },
+        },
+        legend: { labels: { color: '#D1D5DB' } },
+      },
+      scales: {
+        x: { ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.08)' } },
+        y: { ticks: { color: '#E5E7EB' }, grid: { color: 'rgba(255,255,255,0.1)' } },
+      },
+    },
+  };
+
+  const chartUrl =
+    `https://quickchart.io/chart?w=920&h=520&bkg=${encodeURIComponent('#111827')}` +
+    `&c=${encodeURIComponent(JSON.stringify(chartConfig))}`;
+
+  const imgRes = await fetch(chartUrl, { signal: AbortSignal.timeout(15000) });
+  if (!imgRes.ok) {
+    throw new Error(`QuickChart HTTP ${imgRes.status}`);
+  }
+  const buffer = Buffer.from(await imgRes.arrayBuffer());
+  const totalSpent = spentValues.reduce((s, v) => s + v, 0);
+  const caption =
+    `📊 *Resumen de gastos en gráfico (Power BI × Supabase)*\n` +
+    `• Proyectos activos: ${labels.length}\n` +
+    `• Gasto ejecutado registrado: $${totalSpent.toLocaleString('en-US')} USD\n` +
+    `• Partes diarios: ${dataset.counts.daily_reports} | Apuntes WA: ${dataset.counts.whatsapp_notes}`;
+
+  return { buffer, caption };
+}
+
+/**
  * Consulta obras nuevas guardadas en Supabase para incluirlas en el contexto del bot.
  */
 async function fetchSupabaseProjectsContext() {
@@ -554,6 +762,85 @@ function localFallbackReply(text) {
 }
 
 async function processUserQuery(sock, msg, remoteJid, text) {
+  const trimmed = String(text || '').trim();
+
+  // 1. Vincular usuario web (@usuario)
+  const linkMatch = trimmed.match(/^(?:soy|vincular|usuario)\s+@?([a-z0-9._-]{3,40})$/i);
+  if (linkMatch) {
+    const uname = linkMatch[1].toLowerCase();
+    linkedUserByJid.set(remoteJid, uname);
+    await sendSafeReply(
+      sock,
+      remoteJid,
+      `✅ Chat vinculado al usuario *@${uname}*. Las obras que crees aquí aparecerán en tu cuenta web y en Power BI.`,
+      msg
+    );
+    return;
+  }
+
+  // 2. Gráfico de gastos / Power BI en imagen PNG
+  if (/\b(gr[aá]fico|grafica|gr[aá]fica|chart|imagen\s+de\s+gastos|power\s*bi)\b/i.test(trimmed)) {
+    try {
+      if (!canReplySafely(remoteJid)) return;
+      await sock.sendPresenceUpdate('composing', remoteJid);
+      const chart = await generatePowerBIChartImage();
+      await sock.sendMessage(
+        remoteJid,
+        { image: chart.buffer, caption: chart.caption },
+        { quoted: msg }
+      );
+      await sock.sendPresenceUpdate('paused', remoteJid);
+      return;
+    } catch (err) {
+      logger.error({ err, from: remoteJid }, 'Error generando gráfico Power BI');
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '⚠️ No pude generar la imagen del gráfico en este momento. Intenta de nuevo en unos segundos.',
+        msg
+      );
+      return;
+    }
+  }
+
+  // 3. Crear proyecto / registrar obra por categorías en Supabase
+  if (pendingProjectByJid.has(remoteJid) || /\b(crear|nueva|nuevo|registrar|agregar)\s+(obra|proyecto)\b/i.test(trimmed)) {
+    const combinedText = pendingProjectByJid.has(remoteJid)
+      ? `${pendingProjectByJid.get(remoteJid)} | ${trimmed}`
+      : trimmed;
+    pendingProjectByJid.delete(remoteJid);
+    try {
+      const created = await createProjectInSupabaseFromText(remoteJid, combinedText);
+      if (created.needsDetails) {
+        pendingProjectByJid.set(remoteJid, combinedText);
+        await sendSafeReply(
+          sock,
+          remoteJid,
+          '🏗️ ¡Listo para crear tu obra en Supabase! Dime en un mensaje:\n• *Nombre de la obra*\n• *Ciudad / ubicación*\n• *Área (m²) y presupuesto aproximado*',
+          msg
+        );
+        return;
+      }
+      const p = created.project;
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        `✅ *Obra registrada en Supabase* (usuario: @${created.username}):\n• *Obra:* ${p.name} (${p.type})\n• *Ubicación:* ${p.location} · ${p.area} ${p.area_unit}\n• *Presupuesto:* $${p.budget} ${p.currency}\n• *Categorías creadas:* ${created.activitiesCount} actividades y ${created.materialsCount} materiales.\n\nYa la puedes consultar aquí, en la web HAI y en Power BI.`,
+        msg
+      );
+      return;
+    } catch (err) {
+      logger.error({ err, from: remoteJid }, 'Error creando proyecto en Supabase');
+      await sendSafeReply(
+        sock,
+        remoteJid,
+        '⚠️ No pude guardar la obra en Supabase. Verifica los datos e inténtalo de nuevo.',
+        msg
+      );
+      return;
+    }
+  }
+
   if (BOT_ENDPOINT_URL) {
     const reply = await forwardToWebEndpoint({
       from: remoteJid,
